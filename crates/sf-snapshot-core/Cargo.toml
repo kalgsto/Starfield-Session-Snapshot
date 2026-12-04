@@ -1,0 +1,24 @@
+[package]
+name = "sf-snapshot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform, mod-organizer-agnostic Starfield runtime log and environment snapshot engine."
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6.0"
+hex = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.8"
+walkdir = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3.14"

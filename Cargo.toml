@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sf-snapshot-core",
+    "crates/sf-snapshot",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Starfield Session Snapshot Contributors"]
+repository = "https://github.com/kalgsto/Starfield-Session-Snapshot"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
