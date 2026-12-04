@@ -1,8 +1,47 @@
 use crate::autostart::set_autostart;
 use crate::tray::{TrayAction, TrayController};
-use crate::watcher::{trigger_manual_collection, SharedWatcherState};
+use crate::watcher::{trigger_manual_collection, CollectPopupState, SharedWatcherState};
+
+#[cfg(windows)]
+fn bring_window_to_front_native() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    let title: Vec<u16> = OsStr::new("Starfield Session Snapshot")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd != 0 {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_window_to_front_native() {}
+
+fn show_and_focus_window(ctx: &egui::Context) {
+    bring_window_to_front_native();
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
 use eframe::egui;
-use sf_snapshot_core::bundle::create_shareable_zip;
+use sf_snapshot_core::bundle::{create_shareable_zip_selected, list_session_media_files, SessionMediaItem};
 use sf_snapshot_core::collector::CollectorState;
 use sf_snapshot_core::config::{AppConfig, ModManagerKind};
 use sf_snapshot_core::discovery::{discover_environment, DiscoveredEnvironment};
@@ -12,6 +51,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+struct BundlePickerState {
+    session_id: String,
+    media_items: Vec<(SessionMediaItem, bool)>, // (item, selected — unchecked by default for safety!)
+    scrub_usernames: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -24,8 +70,7 @@ enum Tab {
 pub struct SnapshotApp {
     shared: Arc<Mutex<SharedWatcherState>>,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
-    tray: Option<TrayController>,
+        tray: Option<TrayController>,
     tab: Tab,
     discovered: DiscoveredEnvironment,
     sessions: Vec<SessionRecord>,
@@ -33,17 +78,93 @@ pub struct SnapshotApp {
     zip_scrub_usernames: bool,
     new_watched_proc: String,
     new_redact_term: String,
-    quitting: bool,
     status_toast: String,
+    bundle_picker: Option<BundlePickerState>,
 }
 
 impl SnapshotApp {
     pub fn new(
+        egui_ctx: egui::Context,
         shared: Arc<Mutex<SharedWatcherState>>,
         paused: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
-        tray: Option<TrayController>,
+            tray: Option<TrayController>,
     ) -> Self {
+        if let Some(ref tc) = tray {
+            let ids = tc.ids.clone();
+            let shared_bg = Arc::clone(&shared);
+            let paused_bg = Arc::clone(&paused);
+            let shutdown_bg = Arc::clone(&shutdown);
+            let ctx_bg = egui_ctx.clone();
+
+            // Dedicated blocking menu-event thread: works even when window is hidden on Windows!
+            std::thread::spawn(move || {
+                let rx = TrayController::menu_receiver();
+                while let Ok(ev) = rx.recv() {
+                    if let Some(act) = ids.map_menu_event(&ev.id) {
+                        match act {
+                            TrayAction::Quit => {
+                                shutdown_bg.store(true, Ordering::Relaxed);
+                                ctx_bg.send_viewport_cmd(egui::ViewportCommand::Close);
+                                ctx_bg.request_repaint();
+                                // Guarantee immediate exit even if hidden window event loop is asleep
+                                std::thread::sleep(Duration::from_millis(120));
+                                std::process::exit(0);
+                            }
+                            TrayAction::OpenGui => {
+                                show_and_focus_window(&ctx_bg);
+                            }
+                            TrayAction::OpenFolder => {
+                                let out = {
+                                    let st = shared_bg.lock().unwrap();
+                                    st.config
+                                        .paths
+                                        .output_root
+                                        .clone()
+                                        .unwrap_or_else(AppConfig::default_output_root)
+                                };
+                                let _ = std::fs::create_dir_all(&out);
+                                let _ = open::that(&out);
+                            }
+                            TrayAction::TogglePause => {
+                                let prev = paused_bg.load(Ordering::Relaxed);
+                                let next = !prev;
+                                paused_bg.store(next, Ordering::Relaxed);
+                                ctx_bg.request_repaint();
+                            }
+                            TrayAction::CollectNow => {
+                                let show_pop = shared_bg.lock().unwrap().config.watcher.show_collect_popup;
+                                if show_pop {
+                                    shared_bg.lock().unwrap().collect_popup = CollectPopupState::Running;
+                                    show_and_focus_window(&ctx_bg);
+                                }
+                                let s = Arc::clone(&shared_bg);
+                                let c = ctx_bg.clone();
+                                std::thread::spawn(move || {
+                                    let _ = trigger_manual_collection(&s, true);
+                                    c.request_repaint();
+                                });
+                            }
+                            TrayAction::BundleLatest => {
+                                shared_bg.lock().unwrap().pending_bundle_latest = true;
+                                show_and_focus_window(&ctx_bg);
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Double-click on tray icon restores the window even while hidden
+            let ctx_icon = egui_ctx.clone();
+            std::thread::spawn(move || {
+                let rx = TrayController::icon_receiver();
+                while let Ok(ev) = rx.recv() {
+                    if matches!(ev, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                        show_and_focus_window(&ctx_icon);
+                    }
+                }
+            });
+        }
         let (cfg, discovered) = {
             let st = shared.lock().unwrap();
             let d = discover_environment(&st.config);
@@ -54,7 +175,6 @@ impl SnapshotApp {
         let mut app = Self {
             shared,
             paused,
-            shutdown,
             tray,
             tab: Tab::Sessions,
             discovered,
@@ -63,8 +183,8 @@ impl SnapshotApp {
             zip_scrub_usernames,
             new_watched_proc: String::new(),
             new_redact_term: String::new(),
-            quitting: false,
             status_toast: String::new(),
+            bundle_picker: None,
         };
         app.refresh_sessions();
         app
@@ -102,16 +222,41 @@ impl SnapshotApp {
 
     fn bundle_session(&mut self, session_id: &str) {
         let out = self.output_root();
-        let dest = out.join("exports").join(format!("{}.zip", session_id));
-        match create_shareable_zip(
+        let media = list_session_media_files(&out, session_id);
+        let media_items: Vec<(SessionMediaItem, bool)> = media
+            .into_iter()
+            .map(|m| (m, false)) // unchecked by default so nothing sensitive is ever bundled accidentally
+            .collect();
+        self.bundle_picker = Some(BundlePickerState {
+            session_id: session_id.to_string(),
+            media_items,
+            scrub_usernames: self.zip_scrub_usernames,
+        });
+    }
+
+    fn execute_bundle_export(&mut self, picker: &BundlePickerState) {
+        let out = self.output_root();
+        let dest = out.join("exports").join(format!("{}.zip", picker.session_id));
+        let selected: std::collections::BTreeSet<String> = picker
+            .media_items
+            .iter()
+            .filter(|(_, checked)| *checked)
+            .map(|(item, _)| item.relative_path.clone())
+            .collect();
+        match create_shareable_zip_selected(
             &out,
-            session_id,
+            &picker.session_id,
             &dest,
-            self.zip_include_media,
-            self.zip_scrub_usernames,
+            Some(&selected),
+            false,
+            picker.scrub_usernames,
         ) {
             Ok(p) => {
-                self.status_toast = format!("Bundled shareable ZIP: {}", p.display());
+                self.status_toast = format!(
+                    "Bundled {} ({} media file(s) included)",
+                    p.display(),
+                    selected.len()
+                );
                 if let Some(parent) = p.parent() {
                     let _ = open::that(parent);
                 }
@@ -131,40 +276,7 @@ impl SnapshotApp {
         }
     }
 
-    fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        let action = self.tray.as_ref().and_then(|t| t.poll_action());
-        if let Some(act) = action {
-            match act {
-                TrayAction::BundleLatest => self.bundle_latest(),
-                TrayAction::CollectNow => {
-                    let shared = Arc::clone(&self.shared);
-                    std::thread::spawn(move || {
-                        let _ = trigger_manual_collection(&shared, true);
-                    });
-                    self.status_toast = "Collecting snapshot in background...".to_string();
-                }
-                TrayAction::OpenGui => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::OpenFolder => {
-                    let out = self.output_root();
-                    let _ = std::fs::create_dir_all(&out);
-                    let _ = open::that(&out);
-                }
-                TrayAction::TogglePause => {
-                    let prev = self.paused.load(Ordering::Relaxed);
-                    self.paused.store(!prev, Ordering::Relaxed);
-                }
-                TrayAction::Quit => {
-                    self.quitting = true;
-                    self.shutdown.store(true, Ordering::Relaxed);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-
+    fn handle_tray_events(&mut self, _ctx: &egui::Context) {
         if let Some(ref tray) = self.tray {
             let status_label = self.shared.lock().unwrap().status.label();
             tray.update_status(&status_label, self.paused.load(Ordering::Relaxed));
@@ -414,7 +526,7 @@ impl SnapshotApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_watched_proc)
-                    .hint_text("e.g., AISS_Backend"),
+                    .hint_text("e.g., CompanionApp"),
             );
             if ui.button("Add Process").clicked() && !self.new_watched_proc.trim().is_empty() {
                 cfg.watcher
@@ -426,6 +538,12 @@ impl SnapshotApp {
         });
 
         ui.separator();
+        changed |= ui
+            .checkbox(
+                &mut cfg.watcher.show_collect_popup,
+                "Show progress & completion popup on manual 'Collect Snapshot Now'",
+            )
+            .changed();
         if ui
             .checkbox(&mut cfg.watcher.start_on_login, "Start automatically on OS login (minimized to tray)")
             .changed()
@@ -454,7 +572,19 @@ impl SnapshotApp {
         changed |= ui
             .checkbox(
                 &mut cfg.media.auto_detect_dirs,
-                "Auto-detect Steam, Xbox Game Bar, NVIDIA ShadowPlay, and AMD ReLive folders",
+                "Auto-detect Steam, ShareX, Xbox Game Bar, NVIDIA ShadowPlay, and AMD ReLive folders",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut cfg.media.scan_subfolders,
+                "Scan nested subfolders (supports ShareX YYYY-MM, OBS date folders, etc.)",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(
+                &mut cfg.media.filter_shared_folders_by_game_name,
+                "Only auto-collect files containing 'Starfield' in shared capture folders (Recommended — prevents capturing unrelated desktop screenshots)",
             )
             .changed();
         changed |= ui
@@ -538,40 +668,32 @@ impl SnapshotApp {
             )
             .changed();
 
-        let mut arch_days = cfg.retention.archive_after_days.unwrap_or(0);
         ui.horizontal(|ui| {
             ui.label("Archive active sessions older than (days, 0 = off):");
-            if ui.add(egui::DragValue::new(&mut arch_days).range(0..=365)).changed() {
-                cfg.retention.archive_after_days = if arch_days == 0 { None } else { Some(arch_days) };
-                changed = true;
-            }
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.retention.archive_after_days).range(0..=365))
+                .changed();
         });
 
-        let mut max_total = cfg.retention.max_total_sessions.unwrap_or(0);
         ui.horizontal(|ui| {
             ui.label("Max total sessions kept (active + archived, 0 = unlimited):");
-            if ui.add(egui::DragValue::new(&mut max_total).range(0..=1000)).changed() {
-                cfg.retention.max_total_sessions = if max_total == 0 { None } else { Some(max_total) };
-                changed = true;
-            }
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.retention.max_total_sessions).range(0..=1000))
+                .changed();
         });
 
-        let mut del_days = cfg.retention.delete_after_days.unwrap_or(0);
         ui.horizontal(|ui| {
             ui.label("Auto-delete unpinned sessions older than (days, 0 = never):");
-            if ui.add(egui::DragValue::new(&mut del_days).range(0..=3650)).changed() {
-                cfg.retention.delete_after_days = if del_days == 0 { None } else { Some(del_days) };
-                changed = true;
-            }
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.retention.delete_after_days).range(0..=3650))
+                .changed();
         });
 
-        let mut max_mb = cfg.retention.max_disk_mb.unwrap_or(0);
         ui.horizontal(|ui| {
             ui.label("Max total disk usage (MB, 0 = unlimited):");
-            if ui.add(egui::DragValue::new(&mut max_mb).range(0..=50000)).changed() {
-                cfg.retention.max_disk_mb = if max_mb == 0 { None } else { Some(max_mb) };
-                changed = true;
-            }
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.retention.max_disk_mb).range(0..=50000))
+                .changed();
         });
 
         changed |= ui
@@ -600,13 +722,13 @@ impl SnapshotApp {
         changed |= ui
             .checkbox(
                 &mut cfg.privacy.scrub_usernames,
-                "Scrub local OS username paths (<USER>) in all saved sessions (Recommended)",
+                "Scrub local OS username paths (<USER>) in local saved snapshots",
             )
             .changed();
         if !cfg.privacy.scrub_usernames {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 196, 64),
-                "⚠ Warning: Username scrubbing is disabled. Saved logs, manifests, and paths may expose your local OS account name if shared publicly.",
+                "⚠ Local snapshots keep your OS username in file paths. Exported .zip bundles use a separate privacy setting (scrubbing ON by default) on the Sessions tab.",
             );
         }
         changed |= ui
@@ -642,13 +764,22 @@ impl eframe::App for SnapshotApp {
         self.handle_tray_events(ctx);
 
         // Hide to tray instead of exiting when user clicks window X
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         if self.shared.lock().unwrap().sessions_dirty {
             self.refresh_sessions();
+        }
+        let want_bundle = {
+            let mut st = self.shared.lock().unwrap();
+            let v = st.pending_bundle_latest;
+            st.pending_bundle_latest = false;
+            v
+        };
+        if want_bundle {
+            self.bundle_latest();
         }
 
         // Keep polling tray events gently even while idle
@@ -699,5 +830,168 @@ impl eframe::App for SnapshotApp {
                 Tab::Retention => self.ui_retention_tab(ui),
             }
         });
+
+        let popup_state = self.shared.lock().unwrap().collect_popup.clone();
+        if !matches!(popup_state, CollectPopupState::Hidden) {
+            let mut close_popup = false;
+            let mut bundle_sid: Option<String> = None;
+            let mut open_dir: Option<PathBuf> = None;
+            let mut toggle_dont_show = false;
+
+            let title = match &popup_state {
+                CollectPopupState::Running => "Collecting Snapshot...",
+                CollectPopupState::Finished { headline, .. } => headline.as_str(),
+                CollectPopupState::Hidden => "",
+            };
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    match &popup_state {
+                        CollectPopupState::Running => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Waiting for log handles to settle and building snapshot...");
+                            });
+                        }
+                        CollectPopupState::Finished {
+                            ok,
+                            skipped,
+                            details,
+                            session_id,
+                            session_dir,
+                            ..
+                        } => {
+                            let color = if !*ok {
+                                egui::Color32::LIGHT_RED
+                            } else if *skipped {
+                                egui::Color32::from_rgb(255, 196, 64)
+                            } else {
+                                egui::Color32::from_rgb(100, 220, 120)
+                            };
+                            ui.colored_label(color, details);
+                            ui.add_space(8.0);
+
+                            let mut dont_show = !self.shared.lock().unwrap().config.watcher.show_collect_popup;
+                            if ui.checkbox(&mut dont_show, "Don't show this popup again").changed() {
+                                toggle_dont_show = true;
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if let Some(ref sdir) = session_dir {
+                                    if ui.button("Open Session Folder").clicked() {
+                                        open_dir = Some(sdir.clone());
+                                    }
+                                }
+                                if let Some(ref sid) = session_id {
+                                    if ui.button("Bundle .zip").clicked() {
+                                        bundle_sid = Some(sid.clone());
+                                    }
+                                }
+                                if ui.button("Close").clicked() {
+                                    close_popup = true;
+                                }
+                            });
+                        }
+                        CollectPopupState::Hidden => {}
+                    }
+                });
+
+            if toggle_dont_show {
+                {
+                    let mut st = self.shared.lock().unwrap();
+                    st.config.watcher.show_collect_popup = !st.config.watcher.show_collect_popup;
+                }
+                self.save_config();
+            }
+            if let Some(dir) = open_dir {
+                let _ = open::that(&dir);
+            }
+            if let Some(sid) = bundle_sid {
+                self.bundle_session(&sid);
+            }
+            if close_popup {
+                self.shared.lock().unwrap().collect_popup = CollectPopupState::Hidden;
+            }
+        }
+ 
+        if let Some(mut picker) = self.bundle_picker.take() {
+            let mut do_export = false;
+            let mut keep_open = true;
+
+            egui::Window::new(format!("Export Shareable Bundle - {}", picker.session_id))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(500.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.checkbox(
+                        &mut picker.scrub_usernames,
+                        "Scrub OS username paths (<USER>) in exported ZIP (Recommended)",
+                    );
+                    if !picker.scrub_usernames {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 196, 64),
+                            "⚠ Warning: Exported logs and paths may expose your local OS username.",
+                        );
+                    }
+                    ui.separator();
+
+                    if picker.media_items.is_empty() {
+                        ui.label("No media files attached to this session (logs & environment snapshot only).");
+                    } else {
+                        ui.strong("Select media files to include (unchecked by default for privacy):");
+                        ui.horizontal(|ui| {
+                            if ui.button("Select All").clicked() {
+                                for (_, checked) in &mut picker.media_items {
+                                    *checked = true;
+                                }
+                            }
+                            if ui.button("Select None").clicked() {
+                                for (_, checked) in &mut picker.media_items {
+                                    *checked = false;
+                                }
+                            }
+                        });
+                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                            for (item, checked) in &mut picker.media_items {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        checked,
+                                        format!(
+                                            "{} ({:.2} MB)",
+                                            item.relative_path,
+                                            item.bytes as f64 / (1024.0 * 1024.0)
+                                        ),
+                                    );
+                                    if ui.button("Preview").clicked() {
+                                        let _ = open::that(&item.full_path);
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Create Shareable .zip").clicked() {
+                            do_export = true;
+                            keep_open = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+
+            if do_export {
+                self.execute_bundle_export(&picker);
+            }
+            if keep_open {
+                self.bundle_picker = Some(picker);
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@ use crate::config::PrivacyConfig;
 use crate::redact::redact_text;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
@@ -16,12 +17,44 @@ fn is_text_file(path: &Path) -> bool {
         .is_some_and(|e| TEXT_EXTS.contains(&e.as_str()))
 }
 
-/// Package an active session directory (plus its linked env_snapshot) into a clean, shareable .zip file.
-pub fn create_shareable_zip(
+
+#[derive(Debug, Clone)]
+pub struct SessionMediaItem {
+    pub relative_path: String, // e.g. "media/Starfield_2026-12-04.png"
+    pub full_path: PathBuf,
+    pub bytes: u64,
+}
+
+pub fn list_session_media_files(output_root: &Path, session_id: &str) -> Vec<SessionMediaItem> {
+    let session_dir = output_root.join("sessions").join(session_id);
+    let media_dir = session_dir.join("media");
+    if !media_dir.exists() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for entry in WalkDir::new(&media_dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let (Ok(rel), Ok(meta)) = (entry.path().strip_prefix(&session_dir), entry.metadata()) {
+            items.push(SessionMediaItem {
+                relative_path: rel.to_string_lossy().replace('\\', "/"),
+                full_path: entry.path().to_path_buf(),
+                bytes: meta.len(),
+            });
+        }
+    }
+    items.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    items
+}
+
+/// Package an active session into a shareable .zip with explicit per-file media selection.
+pub fn create_shareable_zip_selected(
     output_root: &Path,
     session_id: &str,
     dest_zip: &Path,
-    include_media: bool,
+    selected_media_rel_paths: Option<&BTreeSet<String>>,
+    include_all_media_if_none: bool,
     scrub_usernames: bool,
 ) -> std::io::Result<PathBuf> {
     let session_dir = output_root.join("sessions").join(session_id);
@@ -55,8 +88,14 @@ pub fn create_shareable_zip(
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !include_media && rel_str.starts_with("media/") {
-            continue;
+        if rel_str.starts_with("media/") {
+            let allow = match selected_media_rel_paths {
+                Some(set) => set.contains(&rel_str),
+                None => include_all_media_if_none,
+            };
+            if !allow {
+                continue;
+            }
         }
 
         if rel_str == "MANIFEST.json" {
@@ -108,4 +147,15 @@ pub fn create_shareable_zip(
 
     zip.finish()?;
     Ok(dest_zip.to_path_buf())
+}
+
+/// Convenience wrapper for CLI/retention callers.
+pub fn create_shareable_zip(
+    output_root: &Path,
+    session_id: &str,
+    dest_zip: &Path,
+    include_media: bool,
+    scrub_usernames: bool,
+) -> std::io::Result<PathBuf> {
+    create_shareable_zip_selected(output_root, session_id, dest_zip, None, include_media, scrub_usernames)
 }

@@ -13,7 +13,7 @@ A lightweight, cross-platform, mod-organizer-agnostic desktop utility that autom
   - `StarfieldEngineFixes.ini` crash log discovery with automatic filtering of benign `CrashHandler installed`-only `_crash.log` files.
 - **Tool-Agnostic Media Helper:** Automatically associates screenshots and clips captured during your session from Steam, Xbox Game Bar, NVIDIA ShadowPlay, AMD ReLive, OBS, ShareX, or any custom folder—no extra software required (optional FFmpeg slicing if already installed).
 - **Built-In Storage Management:** Automatic archiving (`archive/*.zip`), age/count/disk-cap cleanup, session pinning, and orphan environment-snapshot garbage collection.
-- **Privacy & Share-Safe Bundling:** Always redacts API keys/tokens; scrubs local OS username paths (`<USER>`) by default (opt-out with a clear warning) and offers one-click `.zip` export for Discord support channels or bug reports.
+- **Privacy & Share-Safe Bundling:** Always redacts API keys/tokens; local snapshots retain full paths by default (with an optional scrub toggle), while one-click shareable `.zip` bundles scrub OS username paths (`<USER>`) by default for safe Discord/Nexus sharing.
 
 ## Quick Start
 

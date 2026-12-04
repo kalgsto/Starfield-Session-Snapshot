@@ -151,6 +151,9 @@ fn discover_media_dirs(steam_roots: &[PathBuf]) -> Vec<PathBuf> {
     if let Some(pics) = dirs::picture_dir() {
         push_if_exists(pics.join("Screenshots"));
     }
+    if let Some(docs) = dirs::document_dir() {
+        push_if_exists(docs.join("ShareX").join("Screenshots"));
+    }
 
     found
 }
