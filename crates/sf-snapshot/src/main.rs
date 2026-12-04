@@ -255,10 +255,16 @@ fn main() {
     // Launch lightweight egui GUI + persistent system tray
     let tray = tray::TrayController::try_new().ok();
     let start_visible = !cli.minimized;
+    let app_icon = std::sync::Arc::new(eframe::egui::IconData {
+        rgba: tray::render_vector_icon_rgba(256),
+        width: 256,
+        height: 256,
+    });
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([800.0, 580.0])
             .with_min_inner_size([640.0, 440.0])
+            .with_icon(app_icon)
             .with_visible(start_visible),
         ..Default::default()
     };
@@ -270,8 +276,9 @@ fn main() {
     let _ = eframe::run_native(
         "Starfield Session Snapshot",
         native_options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             Ok(Box::new(gui::SnapshotApp::new(
+                cc.egui_ctx.clone(),
                 app_shared,
                 app_paused,
                 app_shutdown,

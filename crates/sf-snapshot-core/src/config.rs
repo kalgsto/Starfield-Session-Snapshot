@@ -64,7 +64,8 @@ pub struct WatcherConfig {
     pub max_wait_seconds: u64,
     pub start_on_login: bool,
     pub start_minimized: bool,
-    /// Optional companion process names to record as running/not-running (e.g., ["AISS_Backend"]).
+    pub show_collect_popup: bool,
+    /// Optional companion process names to record as running/not-running (e.g., ["CompanionApp"]).
     pub watched_processes: Vec<String>,
 }
 
@@ -77,6 +78,7 @@ impl Default for WatcherConfig {
             max_wait_seconds: 20,
             start_on_login: false,
             start_minimized: true,
+            show_collect_popup: true,
             watched_processes: Vec::new(),
         }
     }
@@ -85,7 +87,7 @@ impl Default for WatcherConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyConfig {
-    /// Default-on (opt-out): replace local OS username/home path segments with <USER>.
+    /// Opt-in for local saved snapshots (default false; exported .zip bundles have their own default-on setting).
     pub scrub_usernames: bool,
     /// Optional additional strings to redact from collected text.
     pub extra_redact_terms: Vec<String>,
@@ -94,7 +96,7 @@ pub struct PrivacyConfig {
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
-            scrub_usernames: true,
+            scrub_usernames: false,
             extra_redact_terms: Vec::new(),
         }
     }
@@ -113,7 +115,7 @@ impl Default for ExportConfig {
     fn default() -> Self {
         Self {
             auto_zip_on_exit: false,
-            zip_include_media_default: true,
+            zip_include_media_default: false,
             zip_scrub_usernames_default: true,
         }
     }
@@ -124,6 +126,11 @@ impl Default for ExportConfig {
 pub struct MediaConfig {
     pub enabled: bool,
     pub auto_detect_dirs: bool,
+    /// Recursively scan nested subfolders up to depth 3 (e.g., ShareX YYYY-MM or OBS date folders).
+    pub scan_subfolders: bool,
+    /// Safety filter (default true): in shared capture folders (ShareX, Screenshots, Captures), only match files whose name contains a game keyword (e.g., 'starfield').
+    pub filter_shared_folders_by_game_name: bool,
+    pub filename_keywords: Vec<String>,
     pub watch_dirs: Vec<PathBuf>,
     /// Extra seconds after Starfield exits to still catch delayed Instant Replay saves.
     pub post_exit_grace_seconds: u64,
@@ -141,6 +148,9 @@ impl Default for MediaConfig {
         Self {
             enabled: true,
             auto_detect_dirs: true,
+            scan_subfolders: true,
+            filter_shared_folders_by_game_name: true,
+            filename_keywords: vec!["starfield".to_string()],
             watch_dirs: Vec::new(),
             post_exit_grace_seconds: 60,
             copy_screenshots: true,
@@ -157,16 +167,16 @@ impl Default for MediaConfig {
 pub struct RetentionConfig {
     /// Number of recent sessions kept uncompressed in sessions/.
     pub max_active_sessions: usize,
-    /// Compress active sessions older than this many days into archive/.
-    pub archive_after_days: Option<u64>,
+    /// Compress active sessions older than this many days into archive/ (0 = off).
+    pub archive_after_days: u64,
     /// When active sessions exceed max_active_sessions, archive overflow instead of deleting immediately.
     pub auto_archive_overflow: bool,
-    /// Hard cap on total sessions (active + archived); oldest unpinned are deleted first.
-    pub max_total_sessions: Option<usize>,
-    /// Automatically delete unpinned sessions older than this many days.
-    pub delete_after_days: Option<u64>,
-    /// Automatically prune oldest unpinned sessions when total storage exceeds this limit (MB).
-    pub max_disk_mb: Option<u64>,
+    /// Hard cap on total sessions (active + archived, 0 = unlimited); oldest unpinned are deleted first.
+    pub max_total_sessions: usize,
+    /// Automatically delete unpinned sessions older than this many days (0 = never).
+    pub delete_after_days: u64,
+    /// Automatically prune oldest unpinned sessions when total storage exceeds this limit in MB (0 = unlimited).
+    pub max_disk_mb: u64,
     /// Clean up env_snapshots/env_<hash>.json files no longer referenced by any session.
     pub gc_orphan_env_snapshots: bool,
 }
@@ -175,11 +185,11 @@ impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
             max_active_sessions: 15,
-            archive_after_days: Some(14),
+            archive_after_days: 14,
             auto_archive_overflow: true,
-            max_total_sessions: Some(50),
-            delete_after_days: Some(90),
-            max_disk_mb: Some(1024),
+            max_total_sessions: 50,
+            delete_after_days: 90,
+            max_disk_mb: 1024,
             gc_orphan_env_snapshots: true,
         }
     }

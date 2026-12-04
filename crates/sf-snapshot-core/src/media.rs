@@ -2,7 +2,9 @@ use crate::config::MediaConfig;
 use crate::redact::scrub_path_display;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
+use walkdir::WalkDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +21,26 @@ pub struct MediaAttachment {
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi"];
+
+fn is_starfield_dedicated_dir(dir: &Path) -> bool {
+    let low = dir.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+    low.contains("/1716740/")
+        || low.ends_with("/1716740")
+        || low.contains("/starfield/")
+        || low.ends_with("/starfield")
+}
+
+fn matches_filename_keywords(file_name: &str, keywords: &[String]) -> bool {
+    if keywords.is_empty() {
+        return true;
+    }
+    let low = file_name.to_ascii_lowercase();
+    keywords
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .any(|k| low.contains(&k))
+}
 
 fn classify_ext(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -141,18 +163,30 @@ pub fn collect_session_media(
     };
 
     let mut attachments = Vec::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
     let media_out = session_dir.join("media");
+    let max_depth = if cfg.scan_subfolders { 3 } else { 1 };
+    let target_slice_bytes = cfg.ffmpeg_target_mb.max(4) * 1024 * 1024;
 
     for dir in watch_dirs {
         if !dir.exists() {
             continue;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+        let needs_name_filter =
+            cfg.filter_shared_folders_by_game_name && !is_starfield_dedicated_dir(dir);
+        for entry in WalkDir::new(dir).max_depth(max_depth).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path().to_path_buf();
+            if needs_name_filter {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !matches_filename_keywords(fname, &cfg.filename_keywords) {
+                    continue;
+                }
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_files.insert(canon) {
                 continue;
             }
             let Some(kind) = classify_ext(&p) else {
@@ -197,6 +231,31 @@ pub fn collect_session_media(
             }
 
             if kind == "video" {
+                // If user enabled FFmpeg slicing and video exceeds target clip size, slice first
+                if bytes > target_slice_bytes {
+                    if let Some(ref ff) = ffmpeg {
+                        let clips_dir = media_out.join("clips");
+                        let parts = try_slice_video_ffmpeg(ff, &p, &clips_dir, cfg.ffmpeg_target_mb);
+                        if !parts.is_empty() {
+                            for part in parts {
+                                if let (Some(pname), Ok(pmeta)) =
+                                    (part.file_name().and_then(|n| n.to_str()), fs::metadata(&part))
+                                {
+                                    attachments.push(MediaAttachment {
+                                        kind: "video_clip".to_string(),
+                                        file_name: pname.to_string(),
+                                        stored_relative_path: Some(format!("media/clips/{}", pname)),
+                                        source_path: src_display.clone(),
+                                        bytes: pmeta.len(),
+                                        mtime_utc: mtime_str.clone(),
+                                        mode: "sliced".to_string(),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if bytes <= max_copy_bytes {
                     if fs::create_dir_all(&media_out).is_ok() {
                         let dest = media_out.join(&file_name);
@@ -212,27 +271,6 @@ pub fn collect_session_media(
                             });
                             continue;
                         }
-                    }
-                } else if let Some(ref ff) = ffmpeg {
-                    let clips_dir = media_out.join("clips");
-                    let parts = try_slice_video_ffmpeg(ff, &p, &clips_dir, cfg.ffmpeg_target_mb);
-                    if !parts.is_empty() {
-                        for part in parts {
-                            if let (Some(pname), Ok(pmeta)) =
-                                (part.file_name().and_then(|n| n.to_str()), fs::metadata(&part))
-                            {
-                                attachments.push(MediaAttachment {
-                                    kind: "video_clip".to_string(),
-                                    file_name: pname.to_string(),
-                                    stored_relative_path: Some(format!("media/clips/{}", pname)),
-                                    source_path: src_display.clone(),
-                                    bytes: pmeta.len(),
-                                    mtime_utc: mtime_str.clone(),
-                                    mode: "sliced".to_string(),
-                                });
-                            }
-                        }
-                        continue;
                     }
                 }
             }

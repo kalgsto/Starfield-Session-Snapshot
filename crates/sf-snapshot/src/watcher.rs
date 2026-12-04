@@ -32,6 +32,20 @@ impl WatcherStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum CollectPopupState {
+    Hidden,
+    Running,
+    Finished {
+        ok: bool,
+        skipped: bool,
+        headline: String,
+        details: String,
+        session_id: Option<String>,
+        session_dir: Option<PathBuf>,
+    },
+}
+
 pub struct SharedWatcherState {
     pub status: WatcherStatus,
     pub last_message: String,
@@ -39,6 +53,8 @@ pub struct SharedWatcherState {
     pub config: AppConfig,
     pub config_path: PathBuf,
     pub sessions_dirty: bool,
+    pub collect_popup: CollectPopupState,
+    pub pending_bundle_latest: bool,
 }
 
 impl SharedWatcherState {
@@ -50,6 +66,8 @@ impl SharedWatcherState {
             config,
             config_path,
             sessions_dirty: true,
+            collect_popup: CollectPopupState::Hidden,
+            pending_bundle_latest: false,
         }
     }
 
@@ -128,6 +146,9 @@ pub fn trigger_manual_collection(
     let cfg = {
         let mut st = shared.lock().unwrap();
         st.status = WatcherStatus::Collecting;
+        if st.config.watcher.show_collect_popup {
+            st.collect_popup = CollectPopupState::Running;
+        }
         st.push_log("Starting manual snapshot collection...");
         st.config.clone()
     };
@@ -150,20 +171,45 @@ pub fn trigger_manual_collection(
             st.status = WatcherStatus::Idle;
             st.sessions_dirty = true;
             if outcome.skipped {
-                st.push_log(
-                    outcome
-                        .skip_reason
-                        .clone()
-                        .unwrap_or_else(|| "Skipped (no new log changes).".to_string()),
-                );
+                let reason = outcome
+                    .skip_reason
+                    .clone()
+                    .unwrap_or_else(|| "Skipped (no new log changes).".to_string());
+                st.push_log(reason.clone());
+                if st.config.watcher.show_collect_popup {
+                    st.collect_popup = CollectPopupState::Finished {
+                        ok: true,
+                        skipped: true,
+                        headline: "Snapshot Skipped".to_string(),
+                        details: reason,
+                        session_id: None,
+                        session_dir: None,
+                    };
+                }
             } else {
-                st.push_log(format!(
-                    "Collected {} (crashes: {}, papyrus errors: {}, media: {})",
-                    outcome.session_id.as_deref().unwrap_or("session"),
+                let sid = outcome.session_id.clone().unwrap_or_else(|| "session".to_string());
+                let details = format!(
+                    "Session: {}\nEnv Fingerprint: {}\nCrash Logs: {} | Papyrus Errors: {} | Media: {}",
+                    sid,
+                    outcome.env_fingerprint.as_deref().unwrap_or("unknown"),
                     outcome.crash_count,
                     outcome.papyrus_errors,
                     outcome.media_count
+                );
+                st.push_log(format!(
+                    "Collected {} (crashes: {}, papyrus errors: {}, media: {})",
+                    sid, outcome.crash_count, outcome.papyrus_errors, outcome.media_count
                 ));
+                if st.config.watcher.show_collect_popup {
+                    st.collect_popup = CollectPopupState::Finished {
+                        ok: true,
+                        skipped: false,
+                        headline: "Snapshot Verified & Saved".to_string(),
+                        details,
+                        session_id: outcome.session_id.clone(),
+                        session_dir: outcome.session_dir.clone(),
+                    };
+                }
             }
             Ok(outcome)
         }
@@ -171,6 +217,16 @@ pub fn trigger_manual_collection(
             let msg = format!("Collection failed: {}", e);
             st.status = WatcherStatus::Error(msg.clone());
             st.push_log(msg.clone());
+            if st.config.watcher.show_collect_popup {
+                st.collect_popup = CollectPopupState::Finished {
+                    ok: false,
+                    skipped: false,
+                    headline: "Snapshot Failed".to_string(),
+                    details: msg.clone(),
+                    session_id: None,
+                    session_dir: None,
+                };
+            }
             Err(msg)
         }
     }

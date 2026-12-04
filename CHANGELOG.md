@@ -14,5 +14,5 @@ All notable changes to Starfield Session Snapshot are documented in this file.
 - Tool-agnostic media helper matching screenshots and clips by session timestamp window, with optional FFmpeg clip slicing and manual GUI attachment.
 - Persistent system-tray icon and lightweight `egui` GUI (Sessions, Setup & Paths, Media Helper, Storage & Privacy).
 - Three-tier retention manager (active count/age, auto-archive to `archive/*.zip`, auto-delete by count/age/disk cap, Pin protection, orphan snapshot GC).
-- Always-on secret/token redaction, default-on OS username path scrubbing (opt-out with warning), and one-click shareable `.zip` session bundling.
+- Always-on secret/token redaction, opt-in local snapshot username scrubbing, and default-on username scrubbing for shareable `.zip` bundles.
 - Headless CLI (`--collect`, `--zip-latest`, `--init`, `--watch`, `--wrap -- %command%`) and native OS autostart registration.

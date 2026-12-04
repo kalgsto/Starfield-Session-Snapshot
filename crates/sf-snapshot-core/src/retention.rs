@@ -154,9 +154,8 @@ pub fn apply_retention(
         }
         unpinned_active_seen += 1;
         let over_count = cfg.max_active_sessions > 0 && unpinned_active_seen > cfg.max_active_sessions;
-        let over_age = cfg
-            .archive_after_days
-            .is_some_and(|days| now - rec.timestamp_utc > Duration::days(days as i64));
+        let over_age = cfg.archive_after_days > 0
+            && (now - rec.timestamp_utc > Duration::days(cfg.archive_after_days as i64));
 
         if over_count || over_age {
             if cfg.auto_archive_overflow {
@@ -178,7 +177,8 @@ pub fn apply_retention(
 
     // Step 2: Prune unpinned sessions exceeding delete_after_days, max_total_sessions, or max_disk_mb
     let mut remaining = list_sessions(output_root, pinned_ids);
-    if let Some(days) = cfg.delete_after_days {
+    if cfg.delete_after_days > 0 {
+        let days = cfg.delete_after_days;
         let cutoff = now - Duration::days(days as i64);
         remaining.retain(|rec| {
             if !rec.pinned && rec.timestamp_utc < cutoff {
@@ -198,7 +198,8 @@ pub fn apply_retention(
     }
 
     // Enforce max_total_sessions (delete oldest unpinned first)
-    if let Some(max_total) = cfg.max_total_sessions {
+    if cfg.max_total_sessions > 0 {
+        let max_total = cfg.max_total_sessions;
         while remaining.len() > max_total {
             if let Some(pos) = remaining.iter().rposition(|r| !r.pinned) {
                 let rec = remaining.remove(pos);
@@ -218,7 +219,8 @@ pub fn apply_retention(
     }
 
     // Enforce max_disk_mb (delete oldest unpinned first)
-    if let Some(max_mb) = cfg.max_disk_mb {
+    if cfg.max_disk_mb > 0 {
+        let max_mb = cfg.max_disk_mb;
         let max_bytes = max_mb * 1024 * 1024;
         let mut total_bytes: u64 = remaining.iter().map(|r| r.bytes).sum();
         while total_bytes > max_bytes {
