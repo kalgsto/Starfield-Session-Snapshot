@@ -2,6 +2,22 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.1.2] - 2026-12-05
+
+### Added
+- Contextual tooltips across all tabs, toolbar buttons, settings, disabled controls, and modals (with keyboard shortcut hints and full-path hover previews).
+- Custom Starfield-inspired space-navy dark theme (`egui::Visuals`) with clear surface elevation, cyan primary actions, amber warnings, and subtle danger styling.
+- Destructive **Delete Session Permanently?** confirmation modal with dimmed backdrop and `Escape` dismissal across all modals.
+- In-app **Pause / Resume** watcher toggle, colored status indicator dot, **Open Folder** button, and live session filter box on the **Sessions** tab.
+- **Extra Custom Redaction Terms** list display with per-term removal and `Enter`-to-submit support (also added to **Optional Companion Processes**).
+- Per-path **Reset to Auto (`×`)** buttons in **Setup & Paths** and keyboard shortcuts (`Ctrl+1..4`, `Ctrl+Shift+C`, `Ctrl+E`, `Ctrl+O`, `Ctrl+P`, `Ctrl+R`/`F5`, `Esc`).
+
+### Fixed
+- Removed the obsolete **Include media in ZIP** checkbox on the **Sessions** tab (replaced by the safe unchecked-by-default export media picker) and persisted the **Scrub OS username paths in ZIP** toggle to `config.toml`.
+- Aligned all settings forms in **Setup & Paths**, **Media Helper**, and **Storage & Privacy** using `egui::Grid` and wrapped every tab in `ScrollArea::vertical()` so nothing clips at smaller window heights.
+- Unified top-bar **Collect Now** with the tray collection popup and disabled it while a collection is running to prevent overlapping runs.
+- Upgraded the **Sessions** empty state into a centered callout card and disabled **Bundle Latest (.zip)** when no active sessions exist.
+
 ## [v0.1.1] - 2026-12-05
 
 ### Added
