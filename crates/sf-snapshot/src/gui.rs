@@ -1,6 +1,6 @@
 use crate::autostart::set_autostart;
 use crate::tray::{TrayAction, TrayController};
-use crate::watcher::{trigger_manual_collection, CollectPopupState, SharedWatcherState};
+use crate::watcher::{normalize_process_target, trigger_manual_collection, CollectPopupState, SharedWatcherState};
 
 #[cfg(windows)]
 fn bring_window_to_front_native() {
@@ -526,14 +526,44 @@ impl SnapshotApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_watched_proc)
-                    .hint_text("e.g., CompanionApp"),
+                    .hint_text("Process name or Browse for .exe (e.g., CompanionApp.exe)")
+                    .desired_width(340.0),
             );
-            if ui.button("Add Process").clicked() && !self.new_watched_proc.trim().is_empty() {
-                cfg.watcher
-                    .watched_processes
-                    .push(self.new_watched_proc.trim().to_string());
-                self.new_watched_proc.clear();
-                changed = true;
+            if ui.button("Browse...").clicked() {
+                let picked = if cfg!(windows) {
+                    rfd::FileDialog::new()
+                        .add_filter("Executables", &["exe"])
+                        .pick_file()
+                } else {
+                    rfd::FileDialog::new().pick_file()
+                };
+                if let Some(path) = picked {
+                    let norm = normalize_process_target(&path.to_string_lossy());
+                    if !norm.is_empty()
+                        && !cfg
+                            .watcher
+                            .watched_processes
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&norm))
+                    {
+                        cfg.watcher.watched_processes.push(norm);
+                        changed = true;
+                    }
+                }
+            }
+            if ui.button("Add Process").clicked() {
+                let norm = normalize_process_target(&self.new_watched_proc);
+                if !norm.is_empty()
+                    && !cfg
+                        .watcher
+                        .watched_processes
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&norm))
+                {
+                    cfg.watcher.watched_processes.push(norm);
+                    self.new_watched_proc.clear();
+                    changed = true;
+                }
             }
         });
 
