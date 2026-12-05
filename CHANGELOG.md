@@ -2,6 +2,14 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.1.1] - 2026-12-05
+
+### Added
+- **Browse...** file picker button next to **Optional Companion Processes** in **Setup & Paths** so users can select an `.exe` directly without typing paths or process names manually.
+
+### Fixed
+- Companion process detection now normalizes full file paths (e.g., `C:\...\Helper.exe`) to executable names automatically so both browsed/pasted paths and bare process names match running processes reliably.
+
 ## [v0.1.0] - 2026-12-04
 
 ### Added

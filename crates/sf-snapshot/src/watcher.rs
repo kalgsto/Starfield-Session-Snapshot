@@ -122,10 +122,25 @@ fn find_starfield_pid(sys: &System) -> Option<u32> {
     None
 }
 
+pub fn normalize_process_target(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // If the user pasted or browsed a full path (Windows or Unix), extract the executable filename
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
 pub fn snapshot_watched_processes(sys: &System, names: &[String]) -> BTreeMap<String, bool> {
     let mut states = BTreeMap::new();
     for target in names {
-        let t_low = target.trim().to_ascii_lowercase();
+        let norm = normalize_process_target(target);
+        let t_low = norm.to_ascii_lowercase();
         if t_low.is_empty() {
             continue;
         }
@@ -134,7 +149,7 @@ pub fn snapshot_watched_processes(sys: &System, names: &[String]) -> BTreeMap<St
             let n = p.name().to_string_lossy().to_ascii_lowercase();
             n == t_low || n.trim_end_matches(".exe") == t_stem
         });
-        states.insert(target.clone(), running);
+        states.insert(norm, running);
     }
     states
 }
@@ -344,4 +359,19 @@ pub fn spawn_watcher_thread(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_process_target;
+
+    #[test]
+    fn test_normalize_process_target_handles_full_paths_and_names() {
+        assert_eq!(
+            normalize_process_target(r"C:\Games\Steam\steamapps\common\Starfield\Data\Tool\Helper.exe"),
+            "Helper.exe"
+        );
+        assert_eq!(normalize_process_target("/usr/bin/helper"), "helper");
+        assert_eq!(normalize_process_target("CompanionApp"), "CompanionApp");
+    }
 }
