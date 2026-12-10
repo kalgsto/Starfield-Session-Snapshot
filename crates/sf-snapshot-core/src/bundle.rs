@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-const TEXT_EXTS: &[&str] = &["md", "txt", "json", "log", "ini", "toml", "csv"];
+const TEXT_EXTS: &[&str] = &["md", "txt", "json", "jsonl", "log", "ini", "toml", "csv"];
 
 fn is_text_file(path: &Path) -> bool {
     path.extension()

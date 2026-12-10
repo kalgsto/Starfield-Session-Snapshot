@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 pub fn set_autostart(enabled: bool) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed to resolve executable path: {}", e))?;
@@ -6,7 +6,7 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String> {
+fn set_autostart_for_exe(exe: &Path, enabled: bool) -> Result<String, String> {
     use winreg::enums::*;
     use winreg::RegKey;
 
@@ -29,7 +29,8 @@ fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String>
 }
 
 #[cfg(target_os = "linux")]
-fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String> {
+fn set_autostart_for_exe(exe: &Path, enabled: bool) -> Result<String, String> {
+    use std::path::PathBuf;
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -56,7 +57,8 @@ fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String>
 }
 
 #[cfg(target_os = "macos")]
-fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String> {
+fn set_autostart_for_exe(exe: &Path, enabled: bool) -> Result<String, String> {
+    use std::path::PathBuf;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "Could not determine HOME directory".to_string())?;
@@ -95,6 +97,6 @@ fn set_autostart_for_exe(exe: &PathBuf, enabled: bool) -> Result<String, String>
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn set_autostart_for_exe(_exe: &PathBuf, _enabled: bool) -> Result<String, String> {
+fn set_autostart_for_exe(_exe: &Path, _enabled: bool) -> Result<String, String> {
     Err("Autostart is not supported on this OS.".to_string())
 }
