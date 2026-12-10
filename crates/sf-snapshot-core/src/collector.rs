@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration as StdDuration;
 use thiserror::Error;
+use walkdir::WalkDir;
+
+const LOG_TAIL_CAP_BYTES: u64 = 262_144;
+const SFSE_TEXT_EXTS: &[&str] = &["log", "txt", "json", "jsonl", "md", "csv"];
+const SFSE_DATA_PLUGIN_EXTS: &[&str] = &["log", "txt", "jsonl"];
+const SFSE_DATA_PLUGIN_LOGS_SUBDIR_EXTS: &[&str] = &["log", "txt", "jsonl", "json", "md", "csv"];
+const MOD_LOGS_EXTS: &[&str] = &["log", "txt", "json", "jsonl", "md"];
 
 #[derive(Debug, Error)]
 pub enum CollectError {
@@ -186,6 +193,64 @@ fn mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
         .map(DateTime::<Utc>::from)
 }
 
+fn has_ext_in(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.iter().any(|allowed| e.eq_ignore_ascii_case(allowed)))
+}
+
+fn is_crash_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("crash")
+}
+
+fn is_fresh(mt: Option<DateTime<Utc>>, anchor: Option<DateTime<Utc>>) -> bool {
+    match (mt, anchor) {
+        (Some(m), Some(a)) => m >= a,
+        (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
+fn is_in_logs_subdir(rel_path: &Path) -> bool {
+    rel_path.parent().is_some_and(|parent| {
+        parent.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("logs"))
+        })
+    })
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn extract_sfse_loader_errors(text: &str) -> Vec<String> {
+    const PATTERNS: &[&str] = &[
+        "couldn't load plugin",
+        "not compatible",
+        "reported as incompatible",
+        "failed to load",
+        "error",
+    ];
+    let mut errors = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if PATTERNS.iter().any(|pat| lower.contains(pat)) {
+            errors.push(trimmed.to_string());
+        }
+    }
+    errors
+}
+
 pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOutcome, CollectError> {
     let env = discover_environment(cfg);
     let layout = resolve_mod_layout(cfg, &env);
@@ -220,14 +285,40 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         cands.pop().or_else(|| docs_root.as_ref().map(|d| d.join(rel)))
     };
 
+    let pick_freshest_existing_any = |rels: &[&str]| -> Option<PathBuf> {
+        let mut cands = Vec::new();
+        for rel in rels {
+            for extra in &layout.extra_log_roots {
+                let p = extra.join(rel);
+                if p.is_file() {
+                    cands.push(p);
+                }
+            }
+            if let Some(ref d) = docs_root {
+                let p = d.join(rel);
+                if p.is_file() {
+                    cands.push(p);
+                }
+            }
+        }
+        cands.sort_by_key(|p| mtime_utc(p));
+        cands.pop()
+    };
+
     let papyrus_log_path = pick_freshest("Logs/Script/Papyrus.0.log");
     let sfse_logs_dir = pick_freshest("SFSE/Logs");
-    let sfse_log_path = pick_freshest("SFSE/sfse.log").or_else(|| {
-        sfse_logs_dir
-            .as_ref()
-            .map(|d| d.join("sfse.log"))
-            .filter(|p| p.exists())
-    });
+    let sfse_log_path = pick_freshest_existing_any(&[
+        "SFSE/Logs/sfse.txt",
+        "SFSE/sfse.txt",
+        "SFSE/Logs/sfse.log",
+        "SFSE/sfse.log",
+    ]);
+    let sfse_loader_log_path = pick_freshest_existing_any(&[
+        "SFSE/Logs/sfse_loader.txt",
+        "SFSE/sfse_loader.txt",
+        "SFSE/Logs/sfse_loader.log",
+        "SFSE/sfse_loader.log",
+    ]);
 
     // Wait for game log handles to settle
     let mut wait_targets = Vec::new();
@@ -451,10 +542,18 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
     let papyrus_logging_enabled = papyrus_enable_val.as_deref() == Some("1");
 
     let sfse_mtime = sfse_log_path.as_deref().and_then(mtime_utc);
+    let loader_mtime = sfse_loader_log_path.as_deref().and_then(mtime_utc);
     let freshness_anchor = req
         .session_start_utc
         .map(|s| s - Duration::minutes(1))
-        .or_else(|| sfse_mtime.map(|m| m - Duration::minutes(10)));
+        .or_else(|| {
+            sfse_mtime.map(|m| match loader_mtime {
+                Some(lm) if lm <= m && (m - lm) <= Duration::hours(24) => {
+                    lm - Duration::seconds(60)
+                }
+                _ => m - Duration::minutes(10),
+            })
+        });
 
     // Papyrus digest (guarded against disabled logging & stale logs)
     let mut papyrus_status = "missing".to_string();
@@ -523,62 +622,366 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         }
     }
 
-    // Copy fresh SFSE logs (capped at 256 KB each)
-    let has_sfse_main = sfse_log_path.as_ref().is_some_and(|p| p.exists());
-    let has_sfse_dir = sfse_logs_dir.as_ref().is_some_and(|p| p.exists());
-    if has_sfse_main || has_sfse_dir {
-        let sfse_out = session_dir.join("sfse_logs");
-        fs::create_dir_all(&sfse_out)?;
-        let mut copied_main = false;
-        if let Some(ref p) = sfse_log_path {
-            if p.exists() {
-                let raw = read_tail_utf8(p, 262_144)?;
-                let san = redact_text(&raw, &cfg.privacy);
-                fs::write(sfse_out.join("sfse.log"), &san.text)?;
-                record_file(&mut manifest_files, &mut redacted_count, "sfse_logs/sfse.log", &p.to_string_lossy(), san.redacted);
-                copied_main = true;
+    // Collect deduplicated log roots (MO2 overwrite / extra roots first, then docs_root)
+    let mut log_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_log_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in layout.extra_log_roots.iter().chain(docs_root.iter()) {
+        if root.exists() && seen_log_roots.insert(canonical_or_self(root)) {
+            log_roots.push(root.clone());
+        }
+    }
+
+    let copy_redacted_log = |manifest_files: &mut Vec<ManifestFileEntry>,
+                             redacted_count: &mut usize,
+                             src: &Path,
+                             rel_dest: &str|
+     -> std::io::Result<String> {
+        let raw = read_tail_utf8(src, LOG_TAIL_CAP_BYTES)?;
+        let san = redact_text(&raw, &cfg.privacy);
+        let dest = session_dir.join(rel_dest);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, &san.text)?;
+        record_file(
+            manifest_files,
+            redacted_count,
+            rel_dest,
+            &src.to_string_lossy(),
+            san.redacted,
+        );
+        Ok(san.text)
+    };
+
+    // 1 & 2. Copy fresh SFSE loader & plugin logs from SFSE/Logs/ (recursive) and top-level SFSE/
+    let mut sfse_loader_summary: Option<(String, Vec<String>)> = None;
+    let mut copied_sfse_rel: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(ref p) = sfse_log_path {
+        if p.is_file() {
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sfse.log")
+                .to_string();
+            let rel = format!("sfse_logs/{}", fname);
+            if let Ok(san_text) = copy_redacted_log(&mut manifest_files, &mut redacted_count, p, &rel) {
+                copied_sfse_rel.insert(fname.to_ascii_lowercase());
+                let errs = extract_sfse_loader_errors(&san_text);
+                sfse_loader_summary = Some((fname, errs));
             }
         }
-        if let Some(ref dir) = sfse_logs_dir {
-            if let Ok(entries) = fs::read_dir(dir) {
-                let mut logs: Vec<PathBuf> = entries
+    }
+
+    if let Some(ref p) = sfse_loader_log_path {
+        if p.is_file() {
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sfse_loader.txt")
+                .to_string();
+            let key = fname.to_ascii_lowercase();
+            if !copied_sfse_rel.contains(&key) {
+                let mt = mtime_utc(p);
+                if is_fresh(mt, freshness_anchor) {
+                    let rel = format!("sfse_logs/{}", fname);
+                    if copy_redacted_log(&mut manifest_files, &mut redacted_count, p, &rel).is_ok() {
+                        copied_sfse_rel.insert(key);
+                    }
+                } else if let Some(m) = mt {
+                    skipped_stale.push(SkippedStaleEntry {
+                        path: scrub_path_display(&p.to_string_lossy(), scrub),
+                        mtime_utc: m.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        reason: "sfse_plugin_log_older_than_session_anchor".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Scan SFSE/Logs/ recursively across log roots
+    let mut seen_sfse_logs_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in &log_roots {
+        let logs_dir = root.join("SFSE").join("Logs");
+        if !logs_dir.is_dir() || !seen_sfse_logs_dirs.insert(canonical_or_self(&logs_dir)) {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = WalkDir::new(&logs_dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        files.sort();
+        for sf in files {
+            if is_crash_filename(&sf) {
+                continue;
+            }
+            let Ok(rel_sub) = sf.strip_prefix(&logs_dir) else {
+                continue;
+            };
+            let rel_sub_str = rel_sub.to_string_lossy().replace('\\', "/");
+            let rel_key = rel_sub_str.to_ascii_lowercase();
+            if copied_sfse_rel.contains(&rel_key) {
+                continue;
+            }
+            let mt = mtime_utc(&sf);
+            if !has_ext_in(&sf, SFSE_TEXT_EXTS) {
+                if let Some(m) = mt {
+                    if is_fresh(Some(m), freshness_anchor) {
+                        skipped_stale.push(SkippedStaleEntry {
+                            path: scrub_path_display(&sf.to_string_lossy(), scrub),
+                            mtime_utc: m.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                            reason: "unsupported_extension_fresh".to_string(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if !is_fresh(mt, freshness_anchor) {
+                if let Some(m) = mt {
+                    skipped_stale.push(SkippedStaleEntry {
+                        path: scrub_path_display(&sf.to_string_lossy(), scrub),
+                        mtime_utc: m.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        reason: "sfse_plugin_log_older_than_session_anchor".to_string(),
+                    });
+                }
+                continue;
+            }
+            let rel = format!("sfse_logs/{}", rel_sub_str);
+            if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+                copied_sfse_rel.insert(rel_key);
+            }
+        }
+    }
+
+    // Scan top-level files directly inside SFSE/ (without clobbering SFSE/Logs/<file>)
+    let mut seen_sfse_parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in &log_roots {
+        let sfse_dir = root.join("SFSE");
+        if !sfse_dir.is_dir() || !seen_sfse_parent_dirs.insert(canonical_or_self(&sfse_dir)) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&sfse_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            for sf in files {
+                if is_crash_filename(&sf) || !has_ext_in(&sf, SFSE_TEXT_EXTS) {
+                    continue;
+                }
+                let Some(fname) = sf.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel_key = fname.to_ascii_lowercase();
+                if copied_sfse_rel.contains(&rel_key) {
+                    continue;
+                }
+                let mt = mtime_utc(&sf);
+                if !is_fresh(mt, freshness_anchor) {
+                    if let Some(m) = mt {
+                        skipped_stale.push(SkippedStaleEntry {
+                            path: scrub_path_display(&sf.to_string_lossy(), scrub),
+                            mtime_utc: m.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                            reason: "sfse_plugin_log_older_than_session_anchor".to_string(),
+                        });
+                    }
+                    continue;
+                }
+                let rel = format!("sfse_logs/{}", fname);
+                if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+                    copied_sfse_rel.insert(rel_key);
+                }
+            }
+        }
+    }
+
+    // 3. Capture fresh Data/SFSE/Plugins/ logs across game root & MO2 layers (highest priority first)
+    let mut seen_data_plugin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut copied_data_plugin_rel: BTreeSet<String> = BTreeSet::new();
+    for layer in layout.data_layers.iter().rev() {
+        let plugins_dir = layer.path.join("SFSE").join("Plugins");
+        if !plugins_dir.is_dir() || !seen_data_plugin_dirs.insert(canonical_or_self(&plugins_dir)) {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = WalkDir::new(&plugins_dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        files.sort();
+        for sf in files {
+            if is_crash_filename(&sf) {
+                continue;
+            }
+            let Ok(rel_sub) = sf.strip_prefix(&plugins_dir) else {
+                continue;
+            };
+            let allowed_exts = if is_in_logs_subdir(rel_sub) {
+                SFSE_DATA_PLUGIN_LOGS_SUBDIR_EXTS
+            } else {
+                SFSE_DATA_PLUGIN_EXTS
+            };
+            if !has_ext_in(&sf, allowed_exts) {
+                continue;
+            }
+            if !is_fresh(mtime_utc(&sf), freshness_anchor) {
+                continue;
+            }
+            let rel_sub_str = rel_sub.to_string_lossy().replace('\\', "/");
+            let rel_key = rel_sub_str.to_ascii_lowercase();
+            if copied_data_plugin_rel.contains(&rel_key) {
+                continue;
+            }
+            let rel = format!("sfse_data_logs/{}", rel_sub_str);
+            if copy_redacted_log(&mut manifest_files, &mut redacted_count, &sf, &rel).is_ok() {
+                copied_data_plugin_rel.insert(rel_key);
+            }
+        }
+    }
+
+    // 4a. Capture fresh game-root top-level *.log files (non-recursive)
+    if let Some(ref gr) = env.game_root {
+        if gr.is_dir() {
+            if let Ok(entries) = fs::read_dir(gr) {
+                let mut files: Vec<PathBuf> = entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log"))
-                            && !p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase()
-                                .contains("crash")
-                    })
+                    .filter(|p| p.is_file() && has_ext_in(p, &["log"]))
                     .collect();
-                logs.sort();
-                for sf in logs {
-                    let fname = sf.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if copied_main && fname.eq_ignore_ascii_case("sfse.log") {
+                files.sort();
+                for gf in files {
+                    if !is_fresh(mtime_utc(&gf), freshness_anchor) {
                         continue;
                     }
-                    if let (Some(anc), Some(mt)) = (freshness_anchor, mtime_utc(&sf)) {
-                        if !fname.eq_ignore_ascii_case("sfse.log") && mt < anc {
-                            skipped_stale.push(SkippedStaleEntry {
-                                path: scrub_path_display(&sf.to_string_lossy(), scrub),
-                                mtime_utc: mt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                                reason: "sfse_plugin_log_older_than_session_anchor".to_string(),
-                            });
-                            continue;
-                        }
+                    let Some(fname) = gf.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let rel = format!("game_root_logs/{}", fname);
+                    let _ = copy_redacted_log(&mut manifest_files, &mut redacted_count, &gf, &rel);
+                }
+            }
+        }
+    }
+
+    // 4b. Capture fresh generic Data/<ModDir>/logs/ files across Data layers (highest priority first)
+    let mut seen_data_layers: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut copied_mod_log_rel: BTreeSet<String> = BTreeSet::new();
+    for layer in layout.data_layers.iter().rev() {
+        if !layer.path.is_dir() || !seen_data_layers.insert(canonical_or_self(&layer.path)) {
+            continue;
+        }
+        let Ok(mod_entries) = fs::read_dir(&layer.path) else {
+            continue;
+        };
+        let mut mod_dirs: Vec<PathBuf> = mod_entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        mod_dirs.sort();
+        for mod_dir in mod_dirs {
+            let Some(mod_dir_name) = mod_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(sub_entries) = fs::read_dir(&mod_dir) else {
+                continue;
+            };
+            let mut logs_subdirs: Vec<PathBuf> = sub_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("logs"))
+                })
+                .collect();
+            logs_subdirs.sort();
+            for logs_subdir in logs_subdirs {
+                let mut files: Vec<PathBuf> = WalkDir::new(&logs_subdir)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.file_type().is_file())
+                    .map(|e| e.into_path())
+                    .collect();
+                files.sort();
+                for lf in files {
+                    if !has_ext_in(&lf, MOD_LOGS_EXTS) {
+                        continue;
                     }
-                    if let Ok(raw) = read_tail_utf8(&sf, 262_144) {
-                        let san = redact_text(&raw, &cfg.privacy);
-                        let rel = format!("sfse_logs/{}", fname);
-                        fs::write(session_dir.join(&rel), &san.text)?;
-                        record_file(&mut manifest_files, &mut redacted_count, &rel, &sf.to_string_lossy(), san.redacted);
+                    if !is_fresh(mtime_utc(&lf), freshness_anchor) {
+                        continue;
+                    }
+                    let Ok(rel_sub) = lf.strip_prefix(&logs_subdir) else {
+                        continue;
+                    };
+                    let rel_sub_str = rel_sub.to_string_lossy().replace('\\', "/");
+                    let rel = format!("mod_logs/{}/{}", mod_dir_name, rel_sub_str);
+                    let rel_key = rel.to_ascii_lowercase();
+                    if copied_mod_log_rel.contains(&rel_key) {
+                        continue;
+                    }
+                    if copy_redacted_log(&mut manifest_files, &mut redacted_count, &lf, &rel).is_ok() {
+                        copied_mod_log_rel.insert(rel_key);
                     }
                 }
             }
+        }
+    }
+
+    // 5a. Capture current-session Papyrus User logs (*.0.log only)
+    let mut seen_papyrus_user_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut copied_papyrus_user: BTreeSet<String> = BTreeSet::new();
+    for root in &log_roots {
+        let user_dir = root.join("Logs").join("Script").join("User");
+        if !user_dir.is_dir() || !seen_papyrus_user_dirs.insert(canonical_or_self(&user_dir)) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&user_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".0.log"))
+                })
+                .collect();
+            files.sort();
+            for uf in files {
+                if !is_fresh(mtime_utc(&uf), freshness_anchor) {
+                    continue;
+                }
+                let Some(fname) = uf.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let key = fname.to_ascii_lowercase();
+                if copied_papyrus_user.contains(&key) {
+                    continue;
+                }
+                let rel = format!("papyrus_user_logs/{}", fname);
+                if copy_redacted_log(&mut manifest_files, &mut redacted_count, &uf, &rel).is_ok() {
+                    copied_papyrus_user.insert(key);
+                }
+            }
+        }
+    }
+
+    // 5b. Capture fresh StarfieldConsoleHistory.log
+    if let Some(ch_path) = pick_freshest_existing_any(&["StarfieldConsoleHistory.log"]) {
+        if is_fresh(mtime_utc(&ch_path), freshness_anchor) {
+            let _ = copy_redacted_log(
+                &mut manifest_files,
+                &mut redacted_count,
+                &ch_path,
+                "misc_logs/StarfieldConsoleHistory.log",
+            );
         }
     }
 
@@ -685,6 +1088,23 @@ pub fn run_collection(cfg: &AppConfig, req: &CollectRequest) -> Result<CollectOu
         String::new()
     };
     summary_lines.push(format!("- Crash logs captured: {}{}", real_crash_count, benign_note));
+    if let Some((ref fname, ref err_lines)) = sfse_loader_summary {
+        summary_lines.push(format!(
+            "- SFSE loader ({}): {} plugin load errors",
+            fname,
+            err_lines.len()
+        ));
+        for line in err_lines.iter().take(10) {
+            summary_lines.push(format!("  - {}", line));
+        }
+        if err_lines.len() > 10 {
+            summary_lines.push(format!(
+                "  - ... (+{} more in sfse_logs/{})",
+                err_lines.len() - 10,
+                fname
+            ));
+        }
+    }
     summary_lines.push(papyrus_summary_line);
     summary_lines.push(format!("- Associated media items: {}", media_attachments.len()));
     if !skipped_stale.is_empty() {
