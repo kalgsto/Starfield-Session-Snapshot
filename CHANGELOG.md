@@ -2,6 +2,14 @@
 
 All notable changes to Starfield Session Snapshot are documented in this file.
 
+## [v0.2.0] - 2026-12-10
+
+### Added
+- **Widened SFSE & Mod Log Capture (`sf-snapshot-core`):** Added SFSE loader error extraction, recursive `Data\SFSE\Plugins` log collection, game-root and generic mod logs, Papyrus user logs, console history, `256 KB` log tail capping, `jsonl`/`csv` bundle inclusion, and `sfse_loader.log` mtime session anchoring with 7 new unit tests.
+- **Sessions Quick-Filter & Shortcuts:** Added 1-click filter chips (`All`, `Pinned`, `Crashes`, `ZIP`), live mono summary strip, `Ctrl+F` filter focus shortcut, and offline `egui-wgpu` headless screenshot audit harness (`ui_audit.rs`).
+
+### Fixed
+- **Desktop UI/UX Polish (`sf-snapshot`):** Replaced missing-glyph status dots with vector-painted `draw_status_dot` indicators, fixed `720x540` top-bar and session-card badge/MB overlaps with fixed `76px` tabular columns and height-bounded RTL rows, expanded crushed `Setup & Paths` inputs to full card width, locked opaque modal surfaces with `alpha=178` scrims and safe `Cancel` focus in `DeleteConfirmState`, and cleared 18 pre-existing clippy warnings.
 ## [v0.1.2] - 2026-12-05
 
 ### Added

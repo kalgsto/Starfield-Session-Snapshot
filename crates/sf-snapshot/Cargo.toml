@@ -21,3 +21,8 @@ tray-icon = "0.20"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+
+[dev-dependencies]
+egui-wgpu = "0.31.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+wgpu = { version = "24.0.5", default-features = false, features = ["wgsl"] }
